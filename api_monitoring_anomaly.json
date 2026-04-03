@@ -1,0 +1,290 @@
+{
+  "name": "API Monitoring + Anomaly Alerts \u2014 Fixed",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "node-cron",
+      "name": "Schedule \u2013 Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        220,
+        340
+      ],
+      "notes": "Polls target APIs every 5 min. Adjust interval in production."
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  { json: { service: 'payments-api',  url: 'https://api.example.com/health',     threshold_ms: 500, expected_status: 200 } },\n  { json: { service: 'inventory-api', url: 'https://inventory.example.com/ping',  threshold_ms: 800, expected_status: 200 } },\n  { json: { service: 'auth-service',  url: 'https://auth.example.com/health',     threshold_ms: 300, expected_status: 200 } }\n];"
+      },
+      "id": "node-targets",
+      "name": "Code \u2013 Define Monitor Targets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "node-http",
+      "name": "HTTP Request \u2013 Probe Endpoint",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        700,
+        340
+      ],
+      "continueOnFail": true,
+      "notes": "continueOnFail=true so a single timeout does not break the monitoring run."
+    },
+    {
+      "parameters": {
+        "jsCode": "const target = $('Code \u2013 Define Monitor Targets').item.json;\nconst probe = $input.first().json;\nconst ts = new Date().toISOString();\nconst statusCode = probe.statusCode ?? 0;\nconst headerLatency = probe.headers?.['x-response-time'] ?? probe.headers?.['X-Response-Time'];\nconst latencyMs = headerLatency\n  ? parseInt(String(headerLatency).replace(/ms$/i, ''), 10)\n  : (probe._error ? 99999 : (probe.body?.latency_ms ?? probe.latency_ms ?? 0));\n\nreturn [{ json: {\n  service: target.service,\n  url: target.url,\n  timestamp: ts,\n  status_code: statusCode,\n  latency_ms: Number.isFinite(latencyMs) ? latencyMs : 0,\n  threshold_ms: target.threshold_ms,\n  expected_status: target.expected_status,\n  is_up: statusCode === target.expected_status,\n  is_slow: (Number.isFinite(latencyMs) ? latencyMs : 0) > target.threshold_ms,\n  error: probe._error ?? null\n} }];"
+      },
+      "id": "node-enrich",
+      "name": "Code \u2013 Enrich Probe Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:8001/analyze",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "node-anomaly",
+      "name": "HTTP \u2013 Anomaly Detection Service",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        1180,
+        260
+      ],
+      "continueOnFail": true,
+      "notes": "Calls the Python FastAPI microservice. It returns anomaly metadata that will be merged back with the probe result before alerting/logging."
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "mergeByPosition",
+        "options": {}
+      },
+      "id": "node-merge-monitor",
+      "name": "Merge \u2013 Probe + Anomaly",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.anomaly || $json.is_up === false }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-check",
+      "name": "IF \u2013 Anomaly or Outage?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1660,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "#alerts-oncall",
+          "cachedResultName": "#alerts-oncall"
+        },
+        "text": "=:rotating_light: *{{ $json.is_up === false ? 'OUTAGE' : 'ANOMALY' }} \u2014 {{ $json.service }}*\n\n\u2022 Status: `{{ $json.status_code }}` (expected `{{ $json.expected_status }}`)\n\u2022 Latency: `{{ $json.latency_ms }}ms` (threshold `{{ $json.threshold_ms }}ms`)\n\u2022 Reason: {{ $json.reason ?? ($json.is_up === false ? 'Endpoint returned non-expected status' : 'Latency spike') }}\n\u2022 Z-score: `{{ $json.z_score ?? 'n/a' }}`\n\u2022 Time: `{{ $json.timestamp }}`\n\u2022 URL: {{ $json.url }}",
+        "otherOptions": {
+          "unfurl_links": false
+        }
+      },
+      "id": "node-alert-slack",
+      "name": "Slack \u2013 Send Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        1900,
+        220
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "slack-cred",
+          "name": "Slack OAuth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "monitoring_log",
+        "columns": "service, url, timestamp, status_code, latency_ms, is_up, is_slow, anomaly, reason, z_score",
+        "additionalFields": {}
+      },
+      "id": "node-db",
+      "name": "Postgres \u2013 Log Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        1900,
+        420
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pg-cred",
+          "name": "Postgres DB"
+        }
+      },
+      "notes": "Optional: swap with any DB node or remove for a no-DB setup."
+    }
+  ],
+  "connections": {
+    "Schedule \u2013 Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Code \u2013 Define Monitor Targets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code \u2013 Define Monitor Targets": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request \u2013 Probe Endpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request \u2013 Probe Endpoint": {
+      "main": [
+        [
+          {
+            "node": "Code \u2013 Enrich Probe Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code \u2013 Enrich Probe Result": {
+      "main": [
+        [
+          {
+            "node": "HTTP \u2013 Anomaly Detection Service",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge \u2013 Probe + Anomaly",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP \u2013 Anomaly Detection Service": {
+      "main": [
+        [
+          {
+            "node": "Merge \u2013 Probe + Anomaly",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge \u2013 Probe + Anomaly": {
+      "main": [
+        [
+          {
+            "node": "IF \u2013 Anomaly or Outage?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF \u2013 Anomaly or Outage?": {
+      "main": [
+        [
+          {
+            "node": "Slack \u2013 Send Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Postgres \u2013 Log Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Postgres \u2013 Log Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "meta": {
+    "description": "Polls API endpoints every 5 min, preserves per-endpoint metadata, merges the Python anomaly result back into the probe result, alerts Slack on outages or spikes, and logs every check to Postgres."
+  },
+  "pinData": {}
+}

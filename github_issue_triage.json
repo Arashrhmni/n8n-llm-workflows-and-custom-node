@@ -1,0 +1,363 @@
+{
+  "name": "GitHub Issue Triage (LLM + Slack) \u2014 Fixed",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "github-issue-triage",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook",
+      "name": "Webhook \u2013 GitHub Issue Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        220,
+        340
+      ],
+      "webhookId": "github-issue-triage-001",
+      "notes": "Configure in GitHub repo Settings \u2192 Webhooks. Event: Issues. Content-Type: application/json. In production, also validate X-Hub-Signature-256 before processing."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.body.action }}",
+              "operation": "equal",
+              "value2": "opened"
+            }
+          ]
+        }
+      },
+      "id": "node-filter",
+      "name": "Filter \u2013 Opened Issues Only",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        460,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "complete",
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini",
+          "cachedResultName": "GPT-4o Mini"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a GitHub issue triage assistant. Classify issues and respond ONLY with a JSON object \u2014 no markdown, no explanation.\n\nJSON schema:\n{\n  \"category\": \"bug\" | \"feature\" | \"question\" | \"docs\" | \"performance\" | \"security\",\n  \"priority\": \"critical\" | \"high\" | \"medium\" | \"low\",\n  \"labels\": [\"string\"],\n  \"summary\": \"string\",\n  \"reply\": \"string\"\n}"
+            },
+            {
+              "role": "user",
+              "content": "=Triage this GitHub issue:\n\nTitle: {{ $json.body.issue.title }}\nBody: {{ $json.body.issue.body }}\nAuthor: {{ $json.body.issue.user.login }}\nRepo: {{ $json.body.repository.full_name }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.2,
+          "maxTokens": 400
+        }
+      },
+      "id": "node-llm",
+      "name": "OpenAI \u2013 Classify Issue",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1,
+      "position": [
+        700,
+        240
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "openai-cred",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $('OpenAI \u2013 Classify Issue').first().json.message.content;\nconst clean = raw.replace(/```json|```/g, '').trim();\ntry {\n  const parsed = JSON.parse(clean);\n  const labels = Array.isArray(parsed.labels) && parsed.labels.length ? parsed.labels.slice(0, 3) : ['needs-triage'];\n  return [{ json: {\n    category: parsed.category || 'question',\n    priority: parsed.priority || 'low',\n    labels,\n    summary: parsed.summary || 'New issue requires review.',\n    reply: parsed.reply || 'Thank you for the issue! Our team will review it shortly.',\n    _raw: raw\n  } }];\n} catch (e) {\n  return [{ json: {\n    category: 'question',\n    priority: 'low',\n    labels: ['needs-triage'],\n    summary: 'Parse error while triaging issue.',\n    reply: 'Thank you for the issue! Our team will review it shortly.',\n    _error: e.message,\n    _raw: raw\n  } }];\n}"
+      },
+      "id": "node-parse",
+      "name": "Code \u2013 Parse LLM JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "addLabels",
+        "owner": "={{ $('Webhook \u2013 GitHub Issue Event').first().json.body.repository.owner.login }}",
+        "repository": "={{ $('Webhook \u2013 GitHub Issue Event').first().json.body.repository.name }}",
+        "issueNumber": "={{ $('Webhook \u2013 GitHub Issue Event').first().json.body.issue.number }}",
+        "labels": "={{ $json.labels.join(',') }}"
+      },
+      "id": "node-label",
+      "name": "GitHub \u2013 Apply Labels",
+      "type": "n8n-nodes-base.github",
+      "typeVersion": 1,
+      "position": [
+        1180,
+        120
+      ],
+      "credentials": {
+        "githubApi": {
+          "id": "github-cred",
+          "name": "GitHub API Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "createComment",
+        "owner": "={{ $('Webhook \u2013 GitHub Issue Event').first().json.body.repository.owner.login }}",
+        "repository": "={{ $('Webhook \u2013 GitHub Issue Event').first().json.body.repository.name }}",
+        "issueNumber": "={{ $('Webhook \u2013 GitHub Issue Event').first().json.body.issue.number }}",
+        "body": "={{ $('Code \u2013 Parse LLM JSON').first().json.reply }}\n\n---\n*Auto-triaged \u00b7 Category: `{{ $('Code \u2013 Parse LLM JSON').first().json.category }}` \u00b7 Priority: `{{ $('Code \u2013 Parse LLM JSON').first().json.priority }}`*"
+      },
+      "id": "node-comment",
+      "name": "GitHub \u2013 Post Triage Comment",
+      "type": "n8n-nodes-base.github",
+      "typeVersion": 1,
+      "position": [
+        1180,
+        280
+      ],
+      "credentials": {
+        "githubApi": {
+          "id": "github-cred",
+          "name": "GitHub API Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "#engineering-alerts",
+          "cachedResultName": "#engineering-alerts"
+        },
+        "text": "=:github: *New {{ $('Code \u2013 Parse LLM JSON').first().json.category.toUpperCase() }} issue* \u2014 `{{ $('Code \u2013 Parse LLM JSON').first().json.priority }}` priority\n\n*<{{ $('Webhook \u2013 GitHub Issue Event').first().json.body.issue.html_url }}|{{ $('Webhook \u2013 GitHub Issue Event').first().json.body.issue.title }}>*\n{{ $('Code \u2013 Parse LLM JSON').first().json.summary }}\n\nLabels: {{ $('Code \u2013 Parse LLM JSON').first().json.labels.map(l => '`' + l + '`').join(' ') }}",
+        "otherOptions": {
+          "unfurl_links": false
+        }
+      },
+      "id": "node-slack",
+      "name": "Slack \u2013 Notify Engineering",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        440
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "slack-cred",
+          "name": "Slack OAuth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "mergeByPosition",
+        "options": {}
+      },
+      "id": "node-merge-gh1",
+      "name": "Merge \u2013 Wait for GitHub Actions",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "mergeByPosition",
+        "options": {}
+      },
+      "id": "node-merge-gh2",
+      "name": "Merge \u2013 Wait for Slack",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [
+        1660,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, handled: true, action: $('Webhook \u2013 GitHub Issue Event').first().json.body.action, issue: $('Webhook \u2013 GitHub Issue Event').first().json.body.issue.number, category: $('Code \u2013 Parse LLM JSON').first().json.category, priority: $('Code \u2013 Parse LLM JSON').first().json.priority }) }}"
+      },
+      "id": "node-respond-ok",
+      "name": "Respond \u2013 Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1900,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, handled: false, reason: 'Ignored because issue action is not opened', action: $('Webhook \u2013 GitHub Issue Event').first().json.body.action }) }}"
+      },
+      "id": "node-respond-ignore",
+      "name": "Respond \u2013 Ignored Action",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        700,
+        520
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook \u2013 GitHub Issue Event": {
+      "main": [
+        [
+          {
+            "node": "Filter \u2013 Opened Issues Only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter \u2013 Opened Issues Only": {
+      "main": [
+        [
+          {
+            "node": "OpenAI \u2013 Classify Issue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond \u2013 Ignored Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI \u2013 Classify Issue": {
+      "main": [
+        [
+          {
+            "node": "Code \u2013 Parse LLM JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code \u2013 Parse LLM JSON": {
+      "main": [
+        [
+          {
+            "node": "GitHub \u2013 Apply Labels",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "GitHub \u2013 Post Triage Comment",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Slack \u2013 Notify Engineering",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub \u2013 Apply Labels": {
+      "main": [
+        [
+          {
+            "node": "Merge \u2013 Wait for GitHub Actions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub \u2013 Post Triage Comment": {
+      "main": [
+        [
+          {
+            "node": "Merge \u2013 Wait for GitHub Actions",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge \u2013 Wait for GitHub Actions": {
+      "main": [
+        [
+          {
+            "node": "Merge \u2013 Wait for Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack \u2013 Notify Engineering": {
+      "main": [
+        [
+          {
+            "node": "Merge \u2013 Wait for Slack",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge \u2013 Wait for Slack": {
+      "main": [
+        [
+          {
+            "node": "Respond \u2013 Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Triages newly opened GitHub issues via OpenAI: classifies category+priority, applies labels, posts a comment, notifies Slack, and responds to the webhook exactly once."
+  },
+  "pinData": {}
+}

@@ -1,0 +1,205 @@
+{
+  "name": "Nightly Data Quality Digest \u2014 Fixed",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "node-cron",
+      "name": "Schedule \u2013 08:00 Weekdays",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        220,
+        340
+      ],
+      "notes": "Runs Mon\u2013Fri at 08:00. Adjust timezone in n8n Settings."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) AS total,\n  SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END)     AS enriched,\n  SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END)    AS errors,\n  ROUND(AVG(quality_score)::numeric, 3)                AS avg_score,\n  SUM(CASE WHEN quality_score < 0.4 THEN 1 ELSE 0 END) AS low_quality,\n  COUNT(DISTINCT category)                             AS categories\nFROM records\nWHERE created_at >= NOW() - INTERVAL '24 hours';",
+        "additionalFields": {}
+      },
+      "id": "node-db",
+      "name": "Postgres \u2013 24h Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        460,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pg-cred",
+          "name": "Postgres DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COALESCE(json_agg(t ORDER BY t.count DESC), '[]'::json) AS flags\nFROM (\n  SELECT quality_flags, COUNT(*) AS count\n  FROM records\n  WHERE created_at >= NOW() - INTERVAL '24 hours'\n    AND quality_flags IS NOT NULL\n    AND quality_flags != '[]'\n  GROUP BY quality_flags\n  ORDER BY count DESC\n  LIMIT 5\n) t;",
+        "additionalFields": {}
+      },
+      "id": "node-flags",
+      "name": "Postgres \u2013 Top Flags (Aggregated)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        460,
+        500
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pg-cred",
+          "name": "Postgres DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "mergeByPosition",
+        "options": {}
+      },
+      "id": "node-merge",
+      "name": "Merge \u2013 One Stats Row + One Flags Row",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [
+        700,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "scoreReport",
+        "operation": "generate",
+        "stats": "={{ JSON.stringify($('Postgres \u2013 24h Stats').first().json) }}",
+        "flags": "={{ JSON.stringify($('Postgres \u2013 Top Flags (Aggregated)').first().json.flags || []) }}",
+        "period": "last_24h"
+      },
+      "id": "node-custom",
+      "name": "DataQual Node \u2013 Generate Report",
+      "type": "n8n-nodes-dataqual.dataQualNode",
+      "typeVersion": 1,
+      "position": [
+        940,
+        400
+      ],
+      "credentials": {
+        "dataQualApi": {
+          "id": "dataqual-cred",
+          "name": "DataQual Microservice"
+        }
+      },
+      "notes": "Uses the custom n8n node (packages/n8n-nodes-dataqual) to call the Python FastAPI microservice and render a rich Markdown/HTML report."
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "#data-quality",
+          "cachedResultName": "#data-quality"
+        },
+        "text": "=:bar_chart: *Daily Data Quality Digest \u2014 {{ new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short' }) }}*\n\n{{ $json.slack_summary }}\n\n<{{ $json.report_url }}|View full report \u2192>",
+        "otherOptions": {
+          "unfurl_links": false
+        }
+      },
+      "id": "node-slack",
+      "name": "Slack \u2013 Post Digest",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        400
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "slack-cred",
+          "name": "Slack OAuth"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule \u2013 08:00 Weekdays": {
+      "main": [
+        [
+          {
+            "node": "Postgres \u2013 24h Stats",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Postgres \u2013 Top Flags (Aggregated)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres \u2013 24h Stats": {
+      "main": [
+        [
+          {
+            "node": "Merge \u2013 One Stats Row + One Flags Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres \u2013 Top Flags (Aggregated)": {
+      "main": [
+        [
+          {
+            "node": "Merge \u2013 One Stats Row + One Flags Row",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge \u2013 One Stats Row + One Flags Row": {
+      "main": [
+        [
+          {
+            "node": "DataQual Node \u2013 Generate Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DataQual Node \u2013 Generate Report": {
+      "main": [
+        [
+          {
+            "node": "Slack \u2013 Post Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "description": "Every weekday morning: queries 24h pipeline stats, aggregates the top flags into a single row, calls the custom DataQual node once, and posts exactly one digest to Slack."
+  },
+  "pinData": {}
+}
